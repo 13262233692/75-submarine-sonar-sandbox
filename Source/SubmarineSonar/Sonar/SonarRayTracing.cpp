@@ -1,5 +1,6 @@
 #include "Sonar/SonarRayTracing.h"
 #include "SubmarineSonar.h"
+#include "Sonar/SonarTargetComponent.h"
 
 float FAcousticRay::GetCurvatureRadiusAtPoint(int32 PointIndex) const
 {
@@ -72,6 +73,15 @@ USonarRayTracing::USonarRayTracing()
 	Config.StepSizeGrowthFactor = 1.5f;
 	Config.CriticalAngleThreshold = 0.005f;
 	Config.bEnableTurningPointRefinement = true;
+	Config.bEnableTargetDetection = true;
+	Config.TargetDetectionRangeKilometers = 30.0f;
+	Config.MinDetectionSNRDB = 6.0f;
+	Config.SourceFrequencyHz = 1500.0f;
+	Config.AmbientNoiseDB = 60.0f;
+	Config.bTerminateRayOnHit = true;
+	Config.MaxTargetsPerRay = 1;
+
+	EchoProcessor = NewObject<USonarEchoProcessor>(this);
 }
 
 void USonarRayTracing::Initialize(USoundSpeedProfile* InSSP, const FRayTracingConfig& InConfig)
@@ -495,6 +505,8 @@ FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition,
 	Ray.PathPoints.Reserve(FMath::Min(Config.MaxStepsPerRay, 10000));
 
 	int32 StepCount = 0;
+	int32 HitsOnThisRay = 0;
+
 	for (; StepCount < Config.MaxStepsPerRay; StepCount++)
 	{
 		const float C = SSP->GetSoundSpeedAtDepth(CurrentPoint.Depth);
@@ -507,12 +519,38 @@ FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition,
 			CurrentStepSize = GetAdaptiveStepSize(CurrentStepSize, Curvature, CurrentPoint.Depth);
 		}
 
+		FRayPoint PrevPoint = CurrentPoint;
+		FRayPoint PrevProjected;
+		PrevProjected.Position = LaunchPosition + FVector(PrevPoint.Range * CosAzimuth, PrevPoint.Range * SinAzimuth, 0);
+		PrevProjected.Position.Z = PrevPoint.Position.Z;
+
 		FAdvanceResult Result = AdvanceRayStep(CurrentPoint, CurrentGammaRad, bIsAscending,
 			SnellConstant, SurfaceBounces, BottomBounces, TurningPoints, CumulativeLoss, CurrentStepSize);
 
 		FRayPoint ProjectedPoint = CurrentPoint;
 		ProjectedPoint.Position.X = LaunchPosition.X + CurrentPoint.Range * CosAzimuth;
 		ProjectedPoint.Position.Y = LaunchPosition.Y + CurrentPoint.Range * SinAzimuth;
+
+		FAdvanceResult TargetHitResult = CheckSegmentForTargets(PrevProjected, ProjectedPoint);
+		if (TargetHitResult.bHitTarget && HitsOnThisRay < Config.MaxTargetsPerRay)
+		{
+			ProcessRayHit(Ray, TargetHitResult, LaunchPosition);
+			HitsOnThisRay++;
+
+			if (Ray.bHasHit)
+			{
+				ProjectedPoint.bHitTarget = true;
+				ProjectedPoint.HitTargetID = Ray.HitEcho.TargetID;
+			}
+
+			if (Config.bTerminateRayOnHit)
+			{
+				Ray.TerminationReason = ERayTerminationReason::TargetHit;
+				Ray.PathPoints.Add(ProjectedPoint);
+				StepCount++;
+				break;
+			}
+		}
 
 		Ray.PathPoints.Add(ProjectedPoint);
 
@@ -563,6 +601,8 @@ TArray<FAcousticRay> USonarRayTracing::TraceRayFan(const FVector& LaunchPosition
 	}
 
 	LastTraceTotalSteps = 0;
+	LastDetectedEchoes.Empty();
+	SourceLocation = LaunchPosition;
 	Rays.Reserve(NumRays);
 
 	const float AngleStep = (NumRays == 1) ? 0.0f : (MaxAngleDeg - MinAngleDeg) / (NumRays - 1);
@@ -591,6 +631,11 @@ TArray<FAcousticRay> USonarRayTracing::TraceRayFan(const FVector& LaunchPosition
 	int32 TerminatedByTL = 0;
 	int32 TerminatedByRange = 0;
 	int32 TerminatedBySOFAR = 0;
+	int32 TerminatedByTarget = 0;
+	int32 NumTargetsDetected = 0;
+	float ClosestTargetRange = MAX_FLT;
+	float ClosingTargets = 0;
+	float OpeningTargets = 0;
 
 	for (const FAcousticRay& Ray : Rays)
 	{
@@ -600,15 +645,27 @@ TArray<FAcousticRay> USonarRayTracing::TraceRayFan(const FVector& LaunchPosition
 		case ERayTerminationReason::TransmissionLossThreshold: TerminatedByTL++; break;
 		case ERayTerminationReason::MaxRangeReached: TerminatedByRange++; break;
 		case ERayTerminationReason::SOFARChannelCycleDetected: TerminatedBySOFAR++; break;
+		case ERayTerminationReason::TargetHit: TerminatedByTarget++; break;
 		default: break;
+		}
+
+		if (Ray.bHasHit)
+		{
+			NumTargetsDetected++;
+			ClosestTargetRange = FMath::Min(ClosestTargetRange, Ray.HitEcho.OneWayRangeMeters);
+			if (Ray.HitEcho.bIsClosing) ClosingTargets++;
+			if (Ray.HitEcho.bIsOpening) OpeningTargets++;
 		}
 	}
 
 	UE_LOG(LogSubmarineSonar, Log,
-		TEXT("Ray fan complete: %d rays, %d total steps, avg %.0f steps/ray. ")
-		TEXT("Terminations: %d by range, %d by TL threshold, %d by SOFAR cycle limit"),
+		TEXT("Ping complete: %d rays, %d total steps, avg %.0f steps/ray. ")
+		TEXT("Terminations: %d range, %d TL, %d SOFAR, %d target. ")
+		TEXT("Detections: %d targets (%.0f closing, %.0f opening), closest %.1fkm"),
 		Rays.Num(), TotalSteps, Rays.Num() > 0 ? (float)TotalSteps / Rays.Num() : 0.0f,
-		TerminatedByRange, TerminatedByTL, TerminatedBySOFAR);
+		TerminatedByRange, TerminatedByTL, TerminatedBySOFAR, TerminatedByTarget,
+		NumTargetsDetected, ClosingTargets, OpeningTargets,
+		ClosestTargetRange < MAX_FLT ? ClosestTargetRange / 1000.0f : 0.0f);
 
 	return Rays;
 }
@@ -662,4 +719,170 @@ TArray<FVector> USonarRayTracing::GenerateEnvelopeSurfacePoints(const TArray<FAc
 	}
 
 	return EnvelopePoints;
+}
+
+void USonarRayTracing::RegisterTarget(USonarTargetComponent* Target)
+{
+	if (!Target || RegisteredTargets.Contains(Target))
+	{
+		return;
+	}
+
+	RegisteredTargets.Add(Target);
+	UE_LOG(LogSubmarineSonar, Log,
+		TEXT("Registered sonar target #%d (type=%d)"),
+		Target->GetTargetID(), (int32)Target->GetTargetSignature().TargetType);
+}
+
+void USonarRayTracing::UnregisterTarget(USonarTargetComponent* Target)
+{
+	if (!Target)
+	{
+		return;
+	}
+
+	RegisteredTargets.Remove(Target);
+}
+
+void USonarRayTracing::ClearAllTargets()
+{
+	RegisteredTargets.Empty();
+	LastDetectedEchoes.Empty();
+}
+
+bool USonarRayTracing::CheckTargetIntersection(const FVector& RayOrigin,
+	const FVector& RayDir, float RayMaxRange, FAdvanceResult& OutResult) const
+{
+	if (!Config.bEnableTargetDetection || RegisteredTargets.Num() == 0)
+	{
+		return false;
+	}
+
+	const float MaxRange = FMath::Min(RayMaxRange, Config.TargetDetectionRangeKilometers * 1000.0f);
+
+	USonarTargetComponent* ClosestTarget = nullptr;
+	float ClosestDistance = MAX_FLT;
+	FVector ClosestPoint = FVector::ZeroVector;
+	FVector ClosestNormal = FVector::ZeroVector;
+
+	for (USonarTargetComponent* Target : RegisteredTargets)
+	{
+		if (!Target || !Target->GetOwner())
+		{
+			continue;
+		}
+
+		const FSonarTargetSignature& Sig = Target->GetTargetSignature();
+		if (Sig.bIsSilentRunning)
+		{
+			continue;
+		}
+
+		float HitDistance = 0.0f;
+		FVector HitPoint = FVector::ZeroVector;
+		FVector HitNormal = FVector::ZeroVector;
+
+		if (Target->GetRayIntersection(RayOrigin, RayDir, MaxRange, HitDistance, HitPoint, HitNormal))
+		{
+			if (HitDistance < ClosestDistance)
+			{
+				ClosestDistance = HitDistance;
+				ClosestTarget = Target;
+				ClosestPoint = HitPoint;
+				ClosestNormal = HitNormal;
+			}
+		}
+	}
+
+	if (ClosestTarget)
+	{
+		OutResult.bHitTarget = true;
+		OutResult.HitTarget = ClosestTarget;
+		OutResult.HitPoint = ClosestPoint;
+		OutResult.HitNormal = ClosestNormal;
+		OutResult.HitDistance = ClosestDistance;
+		return true;
+	}
+
+	return false;
+}
+
+USonarRayTracing::FAdvanceResult USonarRayTracing::CheckSegmentForTargets(
+	const FRayPoint& StartPoint, const FRayPoint& EndPoint) const
+{
+	FAdvanceResult Result;
+
+	if (!Config.bEnableTargetDetection || RegisteredTargets.Num() == 0)
+	{
+		return Result;
+	}
+
+	const FVector SegmentDir = EndPoint.Position - StartPoint.Position;
+	const float SegmentLength = SegmentDir.Size();
+
+	if (SegmentLength < KINDA_SMALL_NUMBER)
+	{
+		return Result;
+	}
+
+	const FVector Dir = SegmentDir / SegmentLength;
+	CheckTargetIntersection(StartPoint.Position, Dir, SegmentLength, Result);
+
+	return Result;
+}
+
+void USonarRayTracing::ProcessRayHit(FAcousticRay& Ray, const FAdvanceResult& HitResult,
+	const FVector& LaunchPosition)
+{
+	if (!EchoProcessor || !HitResult.bHitTarget)
+	{
+		return;
+	}
+
+	if (HitResult.HitTarget)
+	{
+		EchoProcessor->SetSourceFrequency(Config.SourceFrequencyHz);
+	}
+
+	FSonarEcho Echo = EchoProcessor->ProcessEcho(
+		LaunchPosition,
+		SourceVelocity,
+		HitResult.HitPoint,
+		HitResult.HitNormal,
+		Ray,
+		HitResult.HitTarget,
+		Config.AmbientNoiseDB
+	);
+
+	Echo.EchoID = NextEchoID++;
+	Echo.SourceRayID = Ray.RayID;
+
+	if (Echo.SNRDB >= Config.MinDetectionSNRDB)
+	{
+		Ray.bHasHit = true;
+		Ray.HitEcho = Echo;
+		LastDetectedEchoes.Add(Echo);
+
+		FRayPoint HitPoint;
+		HitPoint.Position = HitResult.HitPoint;
+		HitPoint.Depth = FMath::Abs(HitResult.HitPoint.Z);
+		HitPoint.Range = FVector::Dist2D(LaunchPosition, HitResult.HitPoint);
+		HitPoint.TravelTime = Echo.RoundTripTimeSeconds * 0.5f;
+		HitPoint.TransmissionLoss = Echo.ReturnLossDB * 0.5f;
+		HitPoint.bHitTarget = true;
+		HitPoint.HitTargetID = Echo.TargetID;
+		HitPoint.HitNormal = HitResult.HitNormal;
+
+		if (Ray.PathPoints.Num() > 0)
+		{
+			const FRayPoint& LastPt = Ray.PathPoints.Last();
+			HitPoint.GrazingAngleDeg = LastPt.GrazingAngleDeg;
+			HitPoint.SoundSpeed = LastPt.SoundSpeed;
+			HitPoint.SurfaceBounces = LastPt.SurfaceBounces;
+			HitPoint.BottomBounces = LastPt.BottomBounces;
+			HitPoint.TurningPoints = LastPt.TurningPoints;
+		}
+
+		Ray.PathPoints.Add(HitPoint);
+	}
 }

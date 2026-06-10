@@ -3,7 +3,10 @@
 #include "CoreMinimal.h"
 #include "UObject/NoExportTypes.h"
 #include "SoundSpeedProfile.h"
+#include "SonarEcho.h"
 #include "SonarRayTracing.generated.h"
+
+class USonarTargetComponent;
 
 UENUM(BlueprintType)
 enum class ERayTerminationReason : uint8
@@ -19,7 +22,8 @@ enum class ERayTerminationReason : uint8
 	MaxTravelTime UMETA(DisplayName = "Max Travel Time"),
 	MaxStepCount UMETA(DisplayName = "Max Step Count"),
 	SOFARChannelCycleDetected UMETA(DisplayName = "SOFAR Channel Cycle"),
-	CriticalAngleReflection UMETA(DisplayName = "Critical Angle Reflection")
+	CriticalAngleReflection UMETA(DisplayName = "Critical Angle Reflection"),
+	TargetHit UMETA(DisplayName = "Target Hit")
 };
 
 USTRUCT(BlueprintType)
@@ -59,6 +63,15 @@ struct FRayPoint
 
 	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
 	bool bIsTurningPoint = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	bool bHitTarget = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	int32 HitTargetID = -1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	FVector HitNormal = FVector::ZeroVector;
 };
 
 USTRUCT(BlueprintType)
@@ -95,6 +108,12 @@ struct FAcousticRay
 
 	UFUNCTION(BlueprintCallable, Category = "Sonar|Ray")
 	int32 GetNumTurningPoints() const;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	bool bHasHit = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	FSonarEcho HitEcho;
 };
 
 USTRUCT(BlueprintType)
@@ -161,6 +180,27 @@ struct FRayTracingConfig
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
 	bool bEnableTurningPointRefinement = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing|TargetDetection")
+	bool bEnableTargetDetection = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing|TargetDetection", meta = (ClampMin = "1.0", ClampMax = "500.0"))
+	float TargetDetectionRangeKilometers = 30.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing|TargetDetection", meta = (ClampMin = "0.0", ClampMax = "100.0"))
+	float MinDetectionSNRDB = 6.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing|TargetDetection")
+	float SourceFrequencyHz = 1500.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing|TargetDetection")
+	float AmbientNoiseDB = 60.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing|TargetDetection")
+	bool bTerminateRayOnHit = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing|TargetDetection", meta = (ClampMin = "1", ClampMax = "10"))
+	int32 MaxTargetsPerRay = 1;
 };
 
 UCLASS(BlueprintType, ClassGroup = (SonarSim))
@@ -194,8 +234,44 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing")
 	int32 GetLastTraceTotalSteps() const { return LastTraceTotalSteps; }
 
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	void RegisterTarget(USonarTargetComponent* Target);
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	void UnregisterTarget(USonarTargetComponent* Target);
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	void ClearAllTargets();
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	int32 GetNumRegisteredTargets() const { return RegisteredTargets.Num(); }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	const TArray<TObjectPtr<USonarTargetComponent>>& GetRegisteredTargets() const { return RegisteredTargets; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	void SetSourceVelocity(const FVector& Velocity) { SourceVelocity = Velocity; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	FVector GetSourceVelocity() const { return SourceVelocity; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	void SetSourceLocation(const FVector& Location) { SourceLocation = Location; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	FVector GetSourceLocation() const { return SourceLocation; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	TArray<FSonarEcho> GetLastDetectedEchoes() const { return LastDetectedEchoes; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing|Targets")
+	int32 GetLastNumTargetsDetected() const { return LastDetectedEchoes.Num(); }
+
 	UPROPERTY()
 	TObjectPtr<USoundSpeedProfile> SSP = nullptr;
+
+	UPROPERTY()
+	TObjectPtr<USonarEchoProcessor> EchoProcessor = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
 	FRayTracingConfig Config;
@@ -206,10 +282,20 @@ private:
 		bool bHitSurface = false;
 		bool bHitBottom = false;
 		bool bHitTurningPoint = false;
+		bool bHitTarget = false;
 		bool bTerminated = false;
 		ERayTerminationReason TermReason = ERayTerminationReason::None;
 		float ActualStepSize = 0.0f;
+		TObjectPtr<USonarTargetComponent> HitTarget = nullptr;
+		FVector HitPoint = FVector::ZeroVector;
+		FVector HitNormal = FVector::ZeroVector;
+		float HitDistance = 0.0f;
 	};
+
+	bool CheckTargetIntersection(const FVector& RayOrigin, const FVector& RayDir, float RayMaxRange,
+		FAdvanceResult& OutResult) const;
+
+	FAdvanceResult CheckSegmentForTargets(const FRayPoint& StartPoint, const FRayPoint& EndPoint) const;
 
 	float ComputeSnellConstant(float Depth, float LaunchAngleDeg) const;
 	float ComputeGrazingAngleFromTheta(float ThetaRad, bool bIsAscending) const;
@@ -237,5 +323,20 @@ private:
 	float GetAdaptiveStepSize(float CurrentStepSize, float Curvature, float Depth) const;
 	void ValidateConfig();
 
+	void ProcessRayHit(FAcousticRay& Ray, const FAdvanceResult& HitResult, const FVector& LaunchPosition);
+
 	int32 LastTraceTotalSteps = 0;
+	int32 NextEchoID = 1;
+
+	UPROPERTY()
+	FVector SourceVelocity = FVector::ZeroVector;
+
+	UPROPERTY()
+	FVector SourceLocation = FVector::ZeroVector;
+
+	UPROPERTY()
+	TArray<TObjectPtr<USonarTargetComponent>> RegisteredTargets;
+
+	UPROPERTY()
+	TArray<FSonarEcho> LastDetectedEchoes;
 };

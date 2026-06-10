@@ -3,12 +3,18 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "Sonar/SonarRayTracing.h"
+#include "Sonar/SonarEcho.h"
 #include "SonarArrayComponent.generated.h"
+
+class USonarTargetComponent;
+class URadarHUDComponent;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnSonarDataUpdated, const TArray<FAcousticRay>&, Rays);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnPingStarted, float, EstimatedDurationMs);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnPingProgress, float, ProgressPercent, int32, RaysCompleted);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnPingComplete, float, TotalDurationMs);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTargetsDetected, const TArray<FSonarEcho>&, Echoes);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnNewTargetDetected, const FSonarEcho&, Echo);
 
 UENUM(BlueprintType)
 enum class ESonarPingState : uint8
@@ -84,6 +90,39 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Sonar|Array")
 	int32 GetLastPingTotalSteps() const { return LastPingTotalSteps; }
 
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	void RegisterTarget(USonarTargetComponent* Target);
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	void UnregisterTarget(USonarTargetComponent* Target);
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	void ClearAllTargets();
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	const TArray<FSonarEcho>& GetLastDetectedEchoes() const { return LastDetectedEchoes; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	int32 GetNumTargetsDetected() const { return LastDetectedEchoes.Num(); }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	int32 GetNumClosingTargets() const { return NumClosingTargets; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	int32 GetNumOpeningTargets() const { return NumOpeningTargets; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	float GetSourceFrequencyHz() const { return TracingConfig.SourceFrequencyHz; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	void SetSourceFrequencyHz(float FrequencyHz) { TracingConfig.SourceFrequencyHz = FMath::Max(100.0f, FrequencyHz); }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	void SetRadarHUD(URadarHUDComponent* HUD) { RadarHUD = HUD; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Array|Targets")
+	URadarHUDComponent* GetRadarHUD() const { return RadarHUD; }
+
 	UPROPERTY(BlueprintAssignable, Category = "Sonar|Array")
 	FOnSonarDataUpdated OnSonarDataUpdated;
 
@@ -95,6 +134,12 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category = "Sonar|Array")
 	FOnPingComplete OnPingComplete;
+
+	UPROPERTY(BlueprintAssignable, Category = "Sonar|Array|Targets")
+	FOnTargetsDetected OnTargetsDetected;
+
+	UPROPERTY(BlueprintAssignable, Category = "Sonar|Array|Targets")
+	FOnNewTargetDetected OnNewTargetDetected;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Array")
 	float MinElevationAngleDeg = -60.0f;
@@ -178,4 +223,28 @@ private:
 	float AzimuthStep = 0.0f;
 	int32 CurrentAzimuthIndex = 0;
 	bool bWasNearSOFAR = false;
+
+	UPROPERTY()
+	TArray<FSonarEcho> LastDetectedEchoes;
+
+	UPROPERTY()
+	TSet<int32> PreviouslyDetectedTargetIDs;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Sonar|Array|Targets")
+	int32 NumClosingTargets = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Sonar|Array|Targets")
+	int32 NumOpeningTargets = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Sonar|Array|Targets")
+	int32 NumStationaryTargets = 0;
+
+	UPROPERTY()
+	TObjectPtr<URadarHUDComponent> RadarHUD = nullptr;
+
+	UPROPERTY()
+	FVector LastSourceVelocity = FVector::ZeroVector;
+
+	UPROPERTY()
+	FVector LastSourceLocation = FVector::ZeroVector;
 };

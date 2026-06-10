@@ -3,6 +3,8 @@
 #include "GameFramework/Actor.h"
 #include "HAL/PlatformTime.h"
 #include "ProfilingDebugging/ScopedTimers.h"
+#include "Sonar/SonarTargetComponent.h"
+#include "UI/RadarHUDComponent.h"
 
 USonarArrayComponent::USonarArrayComponent()
 {
@@ -43,6 +45,12 @@ void USonarArrayComponent::BeginPlay()
 {
 	Super::BeginPlay();
 
+	if (GetOwner())
+	{
+		LastSourceLocation = GetOwner()->GetActorLocation();
+		LastSourceVelocity = FVector::ZeroVector;
+	}
+
 	if (!RayTracer)
 	{
 		RayTracer = NewObject<USonarRayTracing>(this);
@@ -51,6 +59,8 @@ void USonarArrayComponent::BeginPlay()
 			RayTracer->Initialize(SSP, TracingConfig);
 		}
 	}
+
+	PreviouslyDetectedTargetIDs.Empty();
 }
 
 void USonarArrayComponent::InitializeSonar(USoundSpeedProfile* InSSP)
@@ -86,6 +96,13 @@ void USonarArrayComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
 	TimeSinceLastPing += DeltaTime;
+
+	if (GetOwner() && DeltaTime > KINDA_SMALL_NUMBER)
+	{
+		const FVector CurrentLocation = GetOwner()->GetActorLocation();
+		LastSourceVelocity = (CurrentLocation - LastSourceLocation) / DeltaTime;
+		LastSourceLocation = CurrentLocation;
+	}
 
 	if (PingState == ESonarPingState::Computing)
 	{
@@ -132,6 +149,12 @@ void USonarArrayComponent::StartPing()
 	PendingRays.Reserve(TotalRaysToTrace);
 
 	const FVector OwnerLocation = GetOwner() ? GetOwner()->GetActorLocation() : FVector::ZeroVector;
+
+	if (RayTracer)
+	{
+		RayTracer->SetSourceLocation(OwnerLocation + ArrayOffset);
+		RayTracer->SetSourceVelocity(LastSourceVelocity);
+	}
 	const FRotator OwnerRotation = GetOwner() ? GetOwner()->GetActorRotation() : FRotator::ZeroRotator;
 
 	const float AzimuthBase = OwnerRotation.Yaw;
@@ -250,6 +273,13 @@ void USonarArrayComponent::CompletePing()
 	int32 SOFARTerminated = 0;
 	int32 TLTerminated = 0;
 	int32 RangeTerminated = 0;
+	int32 TargetTerminated = 0;
+
+	TSet<int32> UniqueTargetIDs;
+	LastDetectedEchoes.Empty();
+	NumClosingTargets = 0;
+	NumOpeningTargets = 0;
+	NumStationaryTargets = 0;
 
 	for (const FAcousticRay& Ray : CurrentRays)
 	{
@@ -258,21 +288,59 @@ void USonarArrayComponent::CompletePing()
 		case ERayTerminationReason::SOFARChannelCycleDetected: SOFARTerminated++; break;
 		case ERayTerminationReason::TransmissionLossThreshold: TLTerminated++; break;
 		case ERayTerminationReason::MaxRangeReached: RangeTerminated++; break;
+		case ERayTerminationReason::TargetHit: TargetTerminated++; break;
 		default: break;
+		}
+
+		if (Ray.bHasHit && !UniqueTargetIDs.Contains(Ray.HitEcho.TargetID))
+		{
+			UniqueTargetIDs.Add(Ray.HitEcho.TargetID);
+			LastDetectedEchoes.Add(Ray.HitEcho);
+
+			if (Ray.HitEcho.bIsClosing) NumClosingTargets++;
+			else if (Ray.HitEcho.bIsOpening) NumOpeningTargets++;
+			else NumStationaryTargets++;
+
+			if (!PreviouslyDetectedTargetIDs.Contains(Ray.HitEcho.TargetID))
+			{
+				OnNewTargetDetected.Broadcast(Ray.HitEcho);
+				UE_LOG(LogSubmarineSonar, Log,
+					TEXT("New target detected! ID=%d, Range=%.1fkm, Doppler=%+.1fHz (%s), SNR=%.1fdB"),
+					Ray.HitEcho.TargetID,
+					Ray.HitEcho.OneWayRangeMeters / 1000.0f,
+					Ray.HitEcho.DopplerShiftHz,
+					*Ray.HitEcho.GetDopplerDescription(),
+					Ray.HitEcho.SNRDB);
+			}
 		}
 	}
 
+	PreviouslyDetectedTargetIDs = UniqueTargetIDs;
+
 	UE_LOG(LogSubmarineSonar, Log,
-		TEXT("Sonar ping complete: %d rays in %.2f ms (avg %.2f μs/ray), "
+		TEXT("Sonar ping complete: %d rays in %.2f ms (avg %.2f μs/ray), ")
 			 "%d total steps (avg %.0f steps/ray). "
-			 "Terminations: %d range, %d TL, %d SOFAR cycle"),
+			 "Terminations: %d range, %d TL, %d SOFAR, %d target. "
+			 "Detections: %d unique targets (%d closing, %d opening, %d stationary)"),
 		CurrentRays.Num(), LastPingDurationMs,
 		CurrentRays.Num() > 0 ? LastPingDurationMs * 1000.0f / CurrentRays.Num() : 0.0f,
 		LastPingTotalSteps,
 		CurrentRays.Num() > 0 ? (float)LastPingTotalSteps / CurrentRays.Num() : 0.0f,
-		RangeTerminated, TLTerminated, SOFARTerminated);
+		RangeTerminated, TLTerminated, SOFARTerminated, TargetTerminated,
+		LastDetectedEchoes.Num(), NumClosingTargets, NumOpeningTargets, NumStationaryTargets);
 
 	OnSonarDataUpdated.Broadcast(CurrentRays);
+
+	if (LastDetectedEchoes.Num() > 0)
+	{
+		OnTargetsDetected.Broadcast(LastDetectedEchoes);
+
+		if (RadarHUD)
+		{
+			RadarHUD->UpdateRadarTracks(LastDetectedEchoes);
+		}
+	}
+
 	OnPingComplete.Broadcast(LastPingDurationMs);
 
 	PingState = ESonarPingState::Idle;
@@ -304,4 +372,43 @@ TArray<FVector> USonarArrayComponent::GetRayPathPoints(int32 RayIndex) const
 	}
 
 	return Points;
+}
+
+void USonarArrayComponent::RegisterTarget(USonarTargetComponent* Target)
+{
+	if (!Target || !RayTracer)
+	{
+		return;
+	}
+
+	RayTracer->RegisterTarget(Target);
+}
+
+void USonarArrayComponent::UnregisterTarget(USonarTargetComponent* Target)
+{
+	if (!Target || !RayTracer)
+	{
+		return;
+	}
+
+	RayTracer->UnregisterTarget(Target);
+}
+
+void USonarArrayComponent::ClearAllTargets()
+{
+	if (RayTracer)
+	{
+		RayTracer->ClearAllTargets();
+	}
+
+	LastDetectedEchoes.Empty();
+	PreviouslyDetectedTargetIDs.Empty();
+	NumClosingTargets = 0;
+	NumOpeningTargets = 0;
+	NumStationaryTargets = 0;
+
+	if (RadarHUD)
+	{
+		RadarHUD->ClearAllTracks();
+	}
 }
