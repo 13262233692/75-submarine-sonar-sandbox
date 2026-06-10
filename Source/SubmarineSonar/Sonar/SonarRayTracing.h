@@ -14,7 +14,12 @@ enum class ERayTerminationReason : uint8
 	SurfaceReflectionLimit,
 	BottomReflectionLimit,
 	ShadowZone,
-	InvalidRay
+	InvalidRay,
+	TransmissionLossThreshold UMETA(DisplayName = "Transmission Loss Threshold"),
+	MaxTravelTime UMETA(DisplayName = "Max Travel Time"),
+	MaxStepCount UMETA(DisplayName = "Max Step Count"),
+	SOFARChannelCycleDetected UMETA(DisplayName = "SOFAR Channel Cycle"),
+	CriticalAngleReflection UMETA(DisplayName = "Critical Angle Reflection")
 };
 
 USTRUCT(BlueprintType)
@@ -48,6 +53,12 @@ struct FRayPoint
 
 	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
 	int32 BottomBounces = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	int32 TurningPoints = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	bool bIsTurningPoint = false;
 };
 
 USTRUCT(BlueprintType)
@@ -76,8 +87,14 @@ struct FAcousticRay
 	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
 	float TotalTransmissionLoss = 0.0f;
 
+	UPROPERTY(BlueprintReadOnly, Category = "Sonar|Ray")
+	int32 TotalSteps = 0;
+
 	UFUNCTION(BlueprintCallable, Category = "Sonar|Ray")
 	float GetCurvatureRadiusAtPoint(int32 PointIndex) const;
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Ray")
+	int32 GetNumTurningPoints() const;
 };
 
 USTRUCT(BlueprintType)
@@ -85,20 +102,35 @@ struct FRayTracingConfig
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
-	float StepSizeMeters = 0.5f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "0.1", ClampMax = "50.0"))
+	float StepSizeMeters = 2.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
-	float MaxRangeKilometers = 50.0f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "0.01", ClampMax = "5.0"))
+	float MinStepSizeMeters = 0.2f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "1", ClampMax = "200.0"))
+	float MaxRangeKilometers = 30.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "10.0", ClampMax = "10000.0"))
 	float MaxDepthMeters = 5000.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
-	int32 MaxSurfaceReflections = 5;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "0", ClampMax = "20"))
+	int32 MaxSurfaceReflections = 3;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
-	int32 MaxBottomReflections = 5;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "0", ClampMax = "20"))
+	int32 MaxBottomReflections = 3;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "0", ClampMax = "30"))
+	int32 MaxTurningPoints = 10;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "0", ClampMax = "1000"))
+	int32 MaxStepsPerRay = 50000;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "1.0", ClampMax = "200.0"))
+	float MaxTravelTimeSeconds = 60.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "30.0", ClampMax = "200.0"))
+	float MaxTransmissionLossDB = 100.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
 	float SurfaceReflectionLossDB = 3.0f;
@@ -117,6 +149,18 @@ struct FRayTracingConfig
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
 	bool bEnableAbsorption = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
+	bool bEnableAdaptiveStepSize = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "1.1", ClampMax = "5.0"))
+	float StepSizeGrowthFactor = 1.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing", meta = (ClampMin = "0.001", ClampMax = "0.1"))
+	float CriticalAngleThreshold = 0.005f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sonar|Tracing")
+	bool bEnableTurningPointRefinement = true;
 };
 
 UCLASS(BlueprintType, ClassGroup = (SonarSim))
@@ -142,10 +186,13 @@ public:
 	TArray<FVector> GenerateEnvelopeSurfacePoints(const TArray<FAcousticRay>& Rays, int32 Subdivisions = 4) const;
 
 	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing")
-	void SetTracingConfig(const FRayTracingConfig& NewConfig) { Config = NewConfig; }
+	void SetTracingConfig(const FRayTracingConfig& NewConfig) { Config = NewConfig; ValidateConfig(); }
 
 	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing")
 	FRayTracingConfig GetTracingConfig() const { return Config; }
+
+	UFUNCTION(BlueprintCallable, Category = "Sonar|Tracing")
+	int32 GetLastTraceTotalSteps() const { return LastTraceTotalSteps; }
 
 	UPROPERTY()
 	TObjectPtr<USoundSpeedProfile> SSP = nullptr;
@@ -154,14 +201,41 @@ public:
 	FRayTracingConfig Config;
 
 private:
-	void AdvanceRayStep(FRayPoint& CurrentPoint, float& CurrentAngleRad, float SnellConstant,
-		int32& SurfaceBounces, int32& BottomBounces, float& CumulativeLoss) const;
+	struct FAdvanceResult
+	{
+		bool bHitSurface = false;
+		bool bHitBottom = false;
+		bool bHitTurningPoint = false;
+		bool bTerminated = false;
+		ERayTerminationReason TermReason = ERayTerminationReason::None;
+		float ActualStepSize = 0.0f;
+	};
 
 	float ComputeSnellConstant(float Depth, float LaunchAngleDeg) const;
-	float ComputeGrazingAngle(float CurrentAngleRad) const;
+	float ComputeGrazingAngleFromTheta(float ThetaRad, bool bIsAscending) const;
 	float ComputeTransmissionLoss(float RangeKm, float Depth) const;
+
+	FAdvanceResult AdvanceRayAdaptive(FRayPoint& CurrentPoint, float& CurrentThetaRad, bool& bIsAscending,
+		float SnellConstant, int32& SurfaceBounces, int32& BottomBounces,
+		int32& TurningPoints, float& CumulativeLoss, float CurrentStepSize) const;
+
+	FAdvanceResult AdvanceRayStep(FRayPoint& CurrentPoint, float& CurrentThetaRad, bool& bIsAscending,
+		float SnellConstant, int32& SurfaceBounces, int32& BottomBounces,
+		int32& TurningPoints, float& CumulativeLoss, float StepSize) const;
+
+	void HandleSurfaceReflection(FRayPoint& Point, float& ThetaRad, bool& bIsAscending,
+		int32& BounceCount, float& Loss) const;
+	void HandleBottomReflection(FRayPoint& Point, float& ThetaRad, bool& bIsAscending,
+		int32& BounceCount, float& Loss) const;
+
+	bool RefineTurningPoint(FRayPoint& CurrentPoint, float& ThetaRad, bool& bIsAscending,
+		float SnellConstant, float StepSize, int32& TurningPoints) const;
+
 	bool CheckTermination(const FRayPoint& Point, int32 SurfaceBounces, int32 BottomBounces,
-		ERayTerminationReason& OutReason) const;
-	void HandleSurfaceReflection(FRayPoint& Point, float& AngleRad, int32& BounceCount, float& Loss) const;
-	void HandleBottomReflection(FRayPoint& Point, float& AngleRad, int32& BounceCount, float& Loss) const;
+		int32 TurningPoints, int32 StepCount, ERayTerminationReason& OutReason) const;
+
+	float GetAdaptiveStepSize(float CurrentStepSize, float Curvature, float Depth) const;
+	void ValidateConfig();
+
+	int32 LastTraceTotalSteps = 0;
 };

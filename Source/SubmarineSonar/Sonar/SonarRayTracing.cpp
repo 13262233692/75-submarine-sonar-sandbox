@@ -37,25 +37,56 @@ float FAcousticRay::GetCurvatureRadiusAtPoint(int32 PointIndex) const
 	return (AB * BC * AC) / (4.0f * Area);
 }
 
+int32 FAcousticRay::GetNumTurningPoints() const
+{
+	int32 Count = 0;
+	for (const FRayPoint& Pt : PathPoints)
+	{
+		if (Pt.bIsTurningPoint)
+		{
+			Count++;
+		}
+	}
+	return Count;
+}
+
 USonarRayTracing::USonarRayTracing()
 {
-	Config.StepSizeMeters = 0.5f;
-	Config.MaxRangeKilometers = 50.0f;
+	Config.StepSizeMeters = 2.0f;
+	Config.MinStepSizeMeters = 0.2f;
+	Config.MaxRangeKilometers = 30.0f;
 	Config.MaxDepthMeters = 5000.0f;
-	Config.MaxSurfaceReflections = 5;
-	Config.MaxBottomReflections = 5;
+	Config.MaxSurfaceReflections = 3;
+	Config.MaxBottomReflections = 3;
+	Config.MaxTurningPoints = 10;
+	Config.MaxStepsPerRay = 50000;
+	Config.MaxTravelTimeSeconds = 60.0f;
+	Config.MaxTransmissionLossDB = 100.0f;
 	Config.SurfaceReflectionLossDB = 3.0f;
 	Config.BottomReflectionLossDB = 8.0f;
 	Config.AbsorptionCoefficientDBperKm = 0.15f;
 	Config.SpreadingLossCoefficient = 15.0f;
 	Config.bEnableGeometricSpreading = true;
 	Config.bEnableAbsorption = true;
+	Config.bEnableAdaptiveStepSize = true;
+	Config.StepSizeGrowthFactor = 1.5f;
+	Config.CriticalAngleThreshold = 0.005f;
+	Config.bEnableTurningPointRefinement = true;
 }
 
 void USonarRayTracing::Initialize(USoundSpeedProfile* InSSP, const FRayTracingConfig& InConfig)
 {
 	SSP = InSSP;
 	Config = InConfig;
+	ValidateConfig();
+}
+
+void USonarRayTracing::ValidateConfig()
+{
+	Config.StepSizeMeters = FMath::Clamp(Config.StepSizeMeters, 0.1f, 500.0f);
+	Config.MinStepSizeMeters = FMath::Clamp(Config.MinStepSizeMeters, 0.01f, Config.StepSizeMeters);
+	Config.MaxStepsPerRay = FMath::Clamp(Config.MaxStepsPerRay, 100, 1000000);
+	Config.MaxTurningPoints = FMath::Clamp(Config.MaxTurningPoints, 0, 100);
 }
 
 float USonarRayTracing::ComputeSnellConstant(float Depth, float LaunchAngleDeg) const
@@ -66,13 +97,14 @@ float USonarRayTracing::ComputeSnellConstant(float Depth, float LaunchAngleDeg) 
 	}
 
 	const float C0 = SSP->GetSoundSpeedAtDepth(Depth);
-	const float Theta0 = FMath::DegreesToRadians(90.0f - LaunchAngleDeg);
-	return FMath::Cos(Theta0) / C0;
+	const float Gamma0 = FMath::DegreesToRadians(LaunchAngleDeg);
+	return FMath::Cos(Gamma0) / C0;
 }
 
-float USonarRayTracing::ComputeGrazingAngle(float CurrentAngleRad) const
+float USonarRayTracing::ComputeGrazingAngleFromTheta(float GammaMagRad, bool bIsAscending) const
 {
-	return 90.0f - FMath::RadiansToDegrees(CurrentAngleRad);
+	const float Sign = bIsAscending ? 1.0f : -1.0f;
+	return FMath::RadiansToDegrees(Sign * GammaMagRad);
 }
 
 float USonarRayTracing::ComputeTransmissionLoss(float RangeKm, float Depth) const
@@ -92,80 +124,286 @@ float USonarRayTracing::ComputeTransmissionLoss(float RangeKm, float Depth) cons
 	return Loss;
 }
 
-void USonarRayTracing::AdvanceRayStep(FRayPoint& CurrentPoint, float& CurrentAngleRad, float SnellConstant,
-	int32& SurfaceBounces, int32& BottomBounces, float& CumulativeLoss) const
+float USonarRayTracing::GetAdaptiveStepSize(float CurrentStepSize, float Curvature, float Depth) const
 {
-	if (!SSP)
+	if (!Config.bEnableAdaptiveStepSize)
 	{
-		return;
+		return Config.StepSizeMeters;
 	}
 
-	const float StepSize = Config.StepSizeMeters;
+	const float AbsCurvature = FMath::Abs(Curvature);
 
-	const float C = SSP->GetSoundSpeedAtDepth(CurrentPoint.Depth);
-	const float dCdz = SSP->GetSoundSpeedGradientAtDepth(CurrentPoint.Depth);
+	if (AbsCurvature < KINDA_SMALL_NUMBER)
+	{
+		return FMath::Min(CurrentStepSize * Config.StepSizeGrowthFactor, Config.StepSizeMeters * 5.0f);
+	}
 
-	const float CosTheta = SnellConstant * C;
-	const float Theta = FMath::Acos(FMath::Clamp(CosTheta, -1.0f, 1.0f));
-	CurrentAngleRad = Theta;
+	const float Radius = 1.0f / AbsCurvature;
+	const float MinRadiusFraction = 0.05f;
+	const float DesiredStep = Radius * MinRadiusFraction;
 
-	const float Curvature = -dCdz * CosTheta / C;
-	const float Radius = FMath::Abs(Curvature) > KINDA_SMALL_NUMBER ? 1.0f / Curvature : 1e6f;
+	const float NewStep = FMath::Clamp(DesiredStep, Config.MinStepSizeMeters, Config.StepSizeMeters * 3.0f);
+	return NewStep;
+}
 
-	const float dRange = StepSize * FMath::Sin(Theta);
-	const float dDepth = StepSize * FMath::Cos(Theta);
+USonarRayTracing::FAdvanceResult USonarRayTracing::AdvanceRayStep(FRayPoint& CurrentPoint,
+	float& CurrentGammaRad, bool& bIsAscending,
+	float SnellConstant, int32& SurfaceBounces, int32& BottomBounces,
+	int32& TurningPoints, float& CumulativeLoss, float StepSize) const
+{
+	FAdvanceResult Result;
+	Result.ActualStepSize = StepSize;
 
-	const float NewRange = CurrentPoint.Range + dRange;
-	const float NewDepth = CurrentPoint.Depth + dDepth;
+	if (!SSP)
+	{
+		Result.bTerminated = true;
+		Result.TermReason = ERayTerminationReason::InvalidRay;
+		return Result;
+	}
 
-	CurrentPoint.Range = NewRange;
-	CurrentPoint.Depth = NewDepth;
+	const float CurrentDepth = CurrentPoint.Depth;
+	const float C = SSP->GetSoundSpeedAtDepth(CurrentDepth);
+	const float dCdz = SSP->GetSoundSpeedGradientAtDepth(CurrentDepth);
+
+	float CosGamma = SnellConstant * C;
+	const float AbsCosGamma = FMath::Abs(CosGamma);
+
+	if (AbsCosGamma > 1.0f + Config.CriticalAngleThreshold)
+	{
+		if (Config.bEnableTurningPointRefinement)
+		{
+			const bool bRefined = RefineTurningPoint(CurrentPoint, CurrentGammaRad, bIsAscending,
+				SnellConstant, StepSize, TurningPoints);
+			if (bRefined)
+			{
+				Result.bHitTurningPoint = true;
+				Result.ActualStepSize *= 0.5f;
+				return Result;
+			}
+		}
+
+		CosGamma = FMath::Clamp(CosGamma, -1.0f, 1.0f);
+		bIsAscending = !bIsAscending;
+		TurningPoints++;
+		Result.bHitTurningPoint = true;
+
+		if (TurningPoints >= Config.MaxTurningPoints && Config.MaxTurningPoints > 0)
+		{
+			Result.bTerminated = true;
+			Result.TermReason = ERayTerminationReason::SOFARChannelCycleDetected;
+			return Result;
+		}
+	}
+	else if (AbsCosGamma > 1.0f - Config.CriticalAngleThreshold)
+	{
+		const float Blend = (AbsCosGamma - (1.0f - Config.CriticalAngleThreshold)) / Config.CriticalAngleThreshold;
+		const float Smoothed = FMath::Lerp(AbsCosGamma, 1.0f, FMath::SmoothStep(0.0f, 1.0f, Blend));
+		CosGamma = FMath::Sign(CosGamma) * Smoothed;
+	}
+	else
+	{
+		CosGamma = FMath::Clamp(CosGamma, -1.0f, 1.0f);
+	}
+
+	const float GammaMag = FMath::Acos(CosGamma);
+	CurrentGammaRad = bIsAscending ? GammaMag : -GammaMag;
+
+	const float Curvature = -(1.0f / C) * dCdz * CosGamma;
+
+	const float dRange = FMath::Abs(CosGamma) * StepSize;
+	const float dDepth = -FMath::Sin(CurrentGammaRad) * StepSize;
+
+	CurrentPoint.Range += dRange;
+	CurrentPoint.Depth += dDepth;
 	CurrentPoint.Position.X += dRange;
-	CurrentPoint.Position.Z += dDepth;
+	CurrentPoint.Position.Z += -dDepth;
 
-	CurrentPoint.SoundSpeed = SSP->GetSoundSpeedAtDepth(NewDepth);
+	CurrentPoint.SoundSpeed = SSP->GetSoundSpeedAtDepth(CurrentPoint.Depth);
 	CurrentPoint.TravelTime += StepSize / CurrentPoint.SoundSpeed;
-	CurrentPoint.GrazingAngleDeg = ComputeGrazingAngle(CurrentAngleRad);
+	CurrentPoint.GrazingAngleDeg = FMath::RadiansToDegrees(CurrentGammaRad);
+	CurrentPoint.bIsTurningPoint = false;
+	CurrentPoint.TurningPoints = TurningPoints;
 
-	const float RangeKm = NewRange / 1000.0f;
-	CurrentPoint.TransmissionLoss = ComputeTransmissionLoss(RangeKm, NewDepth) + CumulativeLoss;
+	const float RangeKm = CurrentPoint.Range / 1000.0f;
+	CurrentPoint.TransmissionLoss = ComputeTransmissionLoss(RangeKm, CurrentPoint.Depth) + CumulativeLoss;
 
 	if (CurrentPoint.Depth <= 0.0f)
 	{
-		HandleSurfaceReflection(CurrentPoint, CurrentAngleRad, SurfaceBounces, CumulativeLoss);
+		HandleSurfaceReflection(CurrentPoint, CurrentGammaRad, bIsAscending, SurfaceBounces, CumulativeLoss);
+		Result.bHitSurface = true;
+
+		if (SurfaceBounces > Config.MaxSurfaceReflections && Config.MaxSurfaceReflections > 0)
+		{
+			Result.bTerminated = true;
+			Result.TermReason = ERayTerminationReason::SurfaceReflectionLimit;
+			return Result;
+		}
 	}
 	else if (CurrentPoint.Depth >= Config.MaxDepthMeters)
 	{
-		HandleBottomReflection(CurrentPoint, CurrentAngleRad, BottomBounces, CumulativeLoss);
+		HandleBottomReflection(CurrentPoint, CurrentGammaRad, bIsAscending, BottomBounces, CumulativeLoss);
+		Result.bHitBottom = true;
+
+		if (BottomBounces > Config.MaxBottomReflections && Config.MaxBottomReflections > 0)
+		{
+			Result.bTerminated = true;
+			Result.TermReason = ERayTerminationReason::BottomReflectionLimit;
+			return Result;
+		}
 	}
 
 	CurrentPoint.SurfaceBounces = SurfaceBounces;
 	CurrentPoint.BottomBounces = BottomBounces;
+
+	return Result;
 }
 
-void USonarRayTracing::HandleSurfaceReflection(FRayPoint& Point, float& AngleRad, int32& BounceCount, float& Loss) const
+bool USonarRayTracing::RefineTurningPoint(FRayPoint& CurrentPoint, float& GammaRad, bool& bIsAscending,
+	float SnellConstant, float StepSize, int32& TurningPoints) const
+{
+	if (!SSP)
+	{
+		return false;
+	}
+
+	const int32 MaxBisectionSteps = 20;
+	const float Tolerance = 0.001f;
+
+	float LowDepth = CurrentPoint.Depth;
+	float HighDepth = CurrentPoint.Depth;
+
+	const float DirSign = bIsAscending ? -1.0f : 1.0f;
+	float TestDepth = CurrentPoint.Depth;
+
+	for (int32 i = 0; i < 10; i++)
+	{
+		TestDepth += DirSign * StepSize * 0.1f;
+		const float CTest = SSP->GetSoundSpeedAtDepth(FMath::Max(0.0f, FMath::Min(Config.MaxDepthMeters, TestDepth)));
+		const float CosTest = SnellConstant * CTest;
+
+		if (bIsAscending)
+		{
+			if (FMath::Abs(CosTest) < 1.0f)
+			{
+				LowDepth = TestDepth;
+			}
+			else
+			{
+				HighDepth = TestDepth;
+				break;
+			}
+		}
+		else
+		{
+			if (FMath::Abs(CosTest) < 1.0f)
+			{
+				HighDepth = TestDepth;
+			}
+			else
+			{
+				LowDepth = TestDepth;
+				break;
+			}
+		}
+	}
+
+	float MidDepth = (LowDepth + HighDepth) * 0.5f;
+	float BestGamma = 0.0f;
+	float BestDepth = MidDepth;
+
+	for (int32 i = 0; i < MaxBisectionSteps; i++)
+	{
+		MidDepth = (LowDepth + HighDepth) * 0.5f;
+		const float CMid = SSP->GetSoundSpeedAtDepth(MidDepth);
+		const float CosMid = SnellConstant * CMid;
+		const float AbsCosMid = FMath::Abs(CosMid);
+
+		if (AbsCosMid <= 1.0f)
+		{
+			BestGamma = FMath::Acos(FMath::Clamp(CosMid, -1.0f, 1.0f));
+			BestDepth = MidDepth;
+			if (bIsAscending)
+			{
+				HighDepth = MidDepth;
+			}
+			else
+			{
+				LowDepth = MidDepth;
+			}
+		}
+		else
+		{
+			if (bIsAscending)
+			{
+				LowDepth = MidDepth;
+			}
+			else
+			{
+				HighDepth = MidDepth;
+			}
+		}
+
+		if (FMath::Abs(HighDepth - LowDepth) < Tolerance)
+		{
+			break;
+		}
+	}
+
+	const float CBest = SSP->GetSoundSpeedAtDepth(BestDepth);
+	const float dRange = FMath::Abs(StepSize * 0.3f);
+
+	CurrentPoint.Depth = BestDepth;
+	CurrentPoint.Position.Z = -BestDepth;
+	CurrentPoint.Range += dRange;
+	CurrentPoint.Position.X += dRange;
+	CurrentPoint.SoundSpeed = CBest;
+	CurrentPoint.TravelTime += StepSize * 0.3f / CBest;
+	CurrentPoint.bIsTurningPoint = true;
+	CurrentPoint.GrazingAngleDeg = 0.0f;
+	CurrentPoint.TurningPoints = TurningPoints + 1;
+
+	bIsAscending = !bIsAscending;
+	GammaRad = bIsAscending ? BestGamma : -BestGamma;
+	TurningPoints++;
+
+	const float RangeKm = CurrentPoint.Range / 1000.0f;
+	const float BaseLoss = ComputeTransmissionLoss(RangeKm, BestDepth);
+
+	return true;
+}
+
+void USonarRayTracing::HandleSurfaceReflection(FRayPoint& Point, float& GammaRad, bool& bIsAscending,
+	int32& BounceCount, float& Loss) const
 {
 	BounceCount++;
 	Loss += Config.SurfaceReflectionLossDB;
 	Point.Depth = 0.0f;
 	Point.Position.Z = 0.0f;
 
-	const float Grazing = ComputeGrazingAngle(AngleRad);
-	AngleRad = FMath::DegreesToRadians(90.0f + FMath::Abs(Grazing));
+	const float AbsGamma = FMath::Abs(GammaRad);
+	GammaRad = -AbsGamma;
+	bIsAscending = false;
+
+	Point.GrazingAngleDeg = FMath::RadiansToDegrees(GammaRad);
 }
 
-void USonarRayTracing::HandleBottomReflection(FRayPoint& Point, float& AngleRad, int32& BounceCount, float& Loss) const
+void USonarRayTracing::HandleBottomReflection(FRayPoint& Point, float& GammaRad, bool& bIsAscending,
+	int32& BounceCount, float& Loss) const
 {
 	BounceCount++;
 	Loss += Config.BottomReflectionLossDB;
 	Point.Depth = Config.MaxDepthMeters;
 	Point.Position.Z = -Config.MaxDepthMeters;
 
-	const float Grazing = ComputeGrazingAngle(AngleRad);
-	AngleRad = FMath::DegreesToRadians(90.0f - FMath::Abs(Grazing));
+	const float AbsGamma = FMath::Abs(GammaRad);
+	GammaRad = AbsGamma;
+	bIsAscending = true;
+
+	Point.GrazingAngleDeg = FMath::RadiansToDegrees(GammaRad);
 }
 
-bool USonarRayTracing::CheckTermination(const FRayPoint& Point, int32 SurfaceBounces, int32 BottomBounces,
+bool USonarRayTracing::CheckTermination(const FRayPoint& Point, int32 SurfaceBounces,
+	int32 BottomBounces, int32 TurningPoints, int32 StepCount,
 	ERayTerminationReason& OutReason) const
 {
 	const float MaxRangeMeters = Config.MaxRangeKilometers * 1000.0f;
@@ -176,15 +414,27 @@ bool USonarRayTracing::CheckTermination(const FRayPoint& Point, int32 SurfaceBou
 		return true;
 	}
 
-	if (SurfaceBounces > Config.MaxSurfaceReflections)
+	if (Point.TravelTime >= Config.MaxTravelTimeSeconds)
 	{
-		OutReason = ERayTerminationReason::SurfaceReflectionLimit;
+		OutReason = ERayTerminationReason::MaxTravelTime;
 		return true;
 	}
 
-	if (BottomBounces > Config.MaxBottomReflections)
+	if (Point.TransmissionLoss >= Config.MaxTransmissionLossDB)
 	{
-		OutReason = ERayTerminationReason::BottomReflectionLimit;
+		OutReason = ERayTerminationReason::TransmissionLossThreshold;
+		return true;
+	}
+
+	if (StepCount >= Config.MaxStepsPerRay)
+	{
+		OutReason = ERayTerminationReason::MaxStepCount;
+		return true;
+	}
+
+	if (Config.MaxTurningPoints > 0 && TurningPoints >= Config.MaxTurningPoints)
+	{
+		OutReason = ERayTerminationReason::SOFARChannelCycleDetected;
 		return true;
 	}
 
@@ -192,8 +442,11 @@ bool USonarRayTracing::CheckTermination(const FRayPoint& Point, int32 SurfaceBou
 	return false;
 }
 
-FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition, float LaunchAngleDeg, float AzimuthAngleDeg)
+FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition,
+	float LaunchAngleDeg, float AzimuthAngleDeg)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(SonarRayTracing_TraceSingleRay);
+
 	FAcousticRay Ray;
 	Ray.RayID = 0;
 	Ray.LaunchAngleDeg = LaunchAngleDeg;
@@ -202,7 +455,6 @@ FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition, flo
 	if (!SSP)
 	{
 		Ray.TerminationReason = ERayTerminationReason::InvalidRay;
-		UE_LOG(LogSubmarineSonar, Warning, TEXT("Cannot trace ray: SSP not initialized"));
 		return Ray;
 	}
 
@@ -210,6 +462,12 @@ FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition, flo
 	const float SnellConstant = ComputeSnellConstant(LaunchDepth, LaunchAngleDeg);
 	const float CosAzimuth = FMath::Cos(FMath::DegreesToRadians(AzimuthAngleDeg));
 	const float SinAzimuth = FMath::Sin(FMath::DegreesToRadians(AzimuthAngleDeg));
+
+	if (FMath::IsNearlyZero(SnellConstant) && FMath::IsNearlyZero(LaunchAngleDeg))
+	{
+		UE_LOG(LogSubmarineSonar, VeryVerbose,
+			TEXT("Ray at %.1fm depth with 0° launch angle - SOFAR channel mode"), LaunchDepth);
+	}
 
 	FRayPoint StartPoint;
 	StartPoint.Position = LaunchPosition;
@@ -221,21 +479,36 @@ FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition, flo
 	StartPoint.TransmissionLoss = 0.0f;
 	StartPoint.SurfaceBounces = 0;
 	StartPoint.BottomBounces = 0;
+	StartPoint.TurningPoints = 0;
+	StartPoint.bIsTurningPoint = false;
 	Ray.PathPoints.Add(StartPoint);
 
 	FRayPoint CurrentPoint = StartPoint;
-	float CurrentAngleRad = FMath::DegreesToRadians(90.0f - LaunchAngleDeg);
+	float CurrentGammaRad = FMath::DegreesToRadians(LaunchAngleDeg);
+	bool bIsAscending = LaunchAngleDeg >= 0.0f;
 	int32 SurfaceBounces = 0;
 	int32 BottomBounces = 0;
+	int32 TurningPoints = 0;
 	float CumulativeLoss = 0.0f;
+	float CurrentStepSize = Config.StepSizeMeters;
 
-	const float MaxRangeMeters = Config.MaxRangeKilometers * 1000.0f;
-	const int32 MaxSteps = FMath::CeilToInt(MaxRangeMeters / Config.StepSizeMeters) + 100;
-	const int32 MaxStepsClamped = FMath::Min(MaxSteps, 500000);
+	Ray.PathPoints.Reserve(FMath::Min(Config.MaxStepsPerRay, 10000));
 
-	for (int32 Step = 0; Step < MaxStepsClamped; Step++)
+	int32 StepCount = 0;
+	for (; StepCount < Config.MaxStepsPerRay; StepCount++)
 	{
-		AdvanceRayStep(CurrentPoint, CurrentAngleRad, SnellConstant, SurfaceBounces, BottomBounces, CumulativeLoss);
+		const float C = SSP->GetSoundSpeedAtDepth(CurrentPoint.Depth);
+		const float dCdz = SSP->GetSoundSpeedGradientAtDepth(CurrentPoint.Depth);
+		const float CosGamma = SnellConstant * C;
+		const float Curvature = -(1.0f / C) * dCdz * FMath::Abs(CosGamma);
+
+		if (Config.bEnableAdaptiveStepSize)
+		{
+			CurrentStepSize = GetAdaptiveStepSize(CurrentStepSize, Curvature, CurrentPoint.Depth);
+		}
+
+		FAdvanceResult Result = AdvanceRayStep(CurrentPoint, CurrentGammaRad, bIsAscending,
+			SnellConstant, SurfaceBounces, BottomBounces, TurningPoints, CumulativeLoss, CurrentStepSize);
 
 		FRayPoint ProjectedPoint = CurrentPoint;
 		ProjectedPoint.Position.X = LaunchPosition.X + CurrentPoint.Range * CosAzimuth;
@@ -244,12 +517,22 @@ FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition, flo
 		Ray.PathPoints.Add(ProjectedPoint);
 
 		ERayTerminationReason TermReason;
-		if (CheckTermination(ProjectedPoint, SurfaceBounces, BottomBounces, TermReason))
+		if (CheckTermination(ProjectedPoint, SurfaceBounces, BottomBounces,
+			TurningPoints, StepCount, TermReason))
 		{
 			Ray.TerminationReason = TermReason;
 			break;
 		}
+
+		if (Result.bTerminated)
+		{
+			Ray.TerminationReason = Result.TermReason;
+			break;
+		}
 	}
+
+	Ray.TotalSteps = StepCount + 1;
+	LastTraceTotalSteps += Ray.TotalSteps;
 
 	if (Ray.PathPoints.Num() > 0)
 	{
@@ -259,22 +542,42 @@ FAcousticRay USonarRayTracing::TraceSingleRay(const FVector& LaunchPosition, flo
 		Ray.TotalTransmissionLoss = LastPoint.TransmissionLoss;
 	}
 
+	if (Ray.TerminationReason == ERayTerminationReason::None)
+	{
+		Ray.TerminationReason = ERayTerminationReason::MaxStepCount;
+	}
+
 	return Ray;
 }
 
 TArray<FAcousticRay> USonarRayTracing::TraceRayFan(const FVector& LaunchPosition,
 	float MinAngleDeg, float MaxAngleDeg, int32 NumRays, float AzimuthAngleDeg)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(SonarRayTracing_TraceRayFan);
+
 	TArray<FAcousticRay> Rays;
 
-	if (NumRays <= 0)
+	if (NumRays <= 0 || !SSP)
 	{
 		return Rays;
 	}
 
+	LastTraceTotalSteps = 0;
 	Rays.Reserve(NumRays);
 
 	const float AngleStep = (NumRays == 1) ? 0.0f : (MaxAngleDeg - MinAngleDeg) / (NumRays - 1);
+
+	const float LaunchDepth = FMath::Abs(LaunchPosition.Z);
+	const float SOFARAxisDepth = SSP->GetSOFARAxisDepth();
+	const float SOFARDistance = FMath::Abs(LaunchDepth - SOFARAxisDepth);
+
+	if (SOFARDistance < 200.0f)
+	{
+		UE_LOG(LogSubmarineSonar, Log,
+			TEXT("TraceRayFan: Launch depth %.1fm is near SOFAR axis (%.1fm). ")
+			TEXT("Will use SOFAR-optimized tracing parameters."),
+			LaunchDepth, SOFARAxisDepth);
+	}
 
 	for (int32 i = 0; i < NumRays; i++)
 	{
@@ -284,10 +587,34 @@ TArray<FAcousticRay> USonarRayTracing::TraceRayFan(const FVector& LaunchPosition
 		Rays.Add(Ray);
 	}
 
+	int32 TotalSteps = 0;
+	int32 TerminatedByTL = 0;
+	int32 TerminatedByRange = 0;
+	int32 TerminatedBySOFAR = 0;
+
+	for (const FAcousticRay& Ray : Rays)
+	{
+		TotalSteps += Ray.TotalSteps;
+		switch (Ray.TerminationReason)
+		{
+		case ERayTerminationReason::TransmissionLossThreshold: TerminatedByTL++; break;
+		case ERayTerminationReason::MaxRangeReached: TerminatedByRange++; break;
+		case ERayTerminationReason::SOFARChannelCycleDetected: TerminatedBySOFAR++; break;
+		default: break;
+		}
+	}
+
+	UE_LOG(LogSubmarineSonar, Log,
+		TEXT("Ray fan complete: %d rays, %d total steps, avg %.0f steps/ray. ")
+		TEXT("Terminations: %d by range, %d by TL threshold, %d by SOFAR cycle limit"),
+		Rays.Num(), TotalSteps, Rays.Num() > 0 ? (float)TotalSteps / Rays.Num() : 0.0f,
+		TerminatedByRange, TerminatedByTL, TerminatedBySOFAR);
+
 	return Rays;
 }
 
-TArray<FVector> USonarRayTracing::GenerateEnvelopeSurfacePoints(const TArray<FAcousticRay>& Rays, int32 Subdivisions) const
+TArray<FVector> USonarRayTracing::GenerateEnvelopeSurfacePoints(const TArray<FAcousticRay>& Rays,
+	int32 Subdivisions) const
 {
 	TArray<FVector> EnvelopePoints;
 
@@ -296,18 +623,18 @@ TArray<FVector> USonarRayTracing::GenerateEnvelopeSurfacePoints(const TArray<FAc
 		return EnvelopePoints;
 	}
 
-	int32 MaxPointsPerRay = 0;
+	int32 MinPoints = INT32_MAX;
 	for (const FAcousticRay& Ray : Rays)
 	{
-		MaxPointsPerRay = FMath::Max(MaxPointsPerRay, Ray.PathPoints.Num());
+		MinPoints = FMath::Min(MinPoints, Ray.PathPoints.Num());
 	}
 
-	if (MaxPointsPerRay == 0)
+	if (MinPoints < 2)
 	{
 		return EnvelopePoints;
 	}
 
-	EnvelopePoints.Reserve(MaxPointsPerRay * Rays.Num() * (Subdivisions + 1));
+	EnvelopePoints.Reserve((Rays.Num() - 1) * MinPoints * (Subdivisions + 1));
 
 	for (int32 RayIdx = 0; RayIdx < Rays.Num() - 1; RayIdx++)
 	{

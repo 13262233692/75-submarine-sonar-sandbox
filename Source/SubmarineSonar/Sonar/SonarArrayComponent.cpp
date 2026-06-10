@@ -1,6 +1,8 @@
 #include "Sonar/SonarArrayComponent.h"
 #include "SubmarineSonar.h"
 #include "GameFramework/Actor.h"
+#include "HAL/PlatformTime.h"
+#include "ProfilingDebugging/ScopedTimers.h"
 
 USonarArrayComponent::USonarArrayComponent()
 {
@@ -15,10 +17,26 @@ USonarArrayComponent::USonarArrayComponent()
 	PingIntervalSeconds = 5.0f;
 	bAutoFire = true;
 	ArrayOffset = FVector::ZeroVector;
+	FrameTimeBudgetMs = 8.0f;
+	bEnableInProgressUpdates = false;
+	RaysPerFrameBatch = 10;
 	LastPingTime = 0.0f;
 	TotalRaysTraced = 0;
-	bIsPinging = false;
+	LastPingDurationMs = 0.0f;
+	LastPingTotalSteps = 0;
+
+	PingState = ESonarPingState::Idle;
+	PingProgress = 0.0f;
 	TimeSinceLastPing = 0.0f;
+	PingStartTime = 0.0;
+	CurrentRayIndex = 0;
+	TotalRaysToTrace = 0;
+	CurrentAzimuth = 0.0f;
+	AzimuthStart = 0.0f;
+	AzimuthEnd = 0.0f;
+	AzimuthStep = 0.0f;
+	CurrentAzimuthIndex = 0;
+	bWasNearSOFAR = false;
 }
 
 void USonarArrayComponent::BeginPlay()
@@ -48,6 +66,20 @@ void USonarArrayComponent::InitializeSonar(USoundSpeedProfile* InSSP)
 	UE_LOG(LogSubmarineSonar, Log, TEXT("Sonar array initialized with SSP"));
 }
 
+int32 USonarArrayComponent::ComputeEstimatedTotalRays() const
+{
+	return NumAzimuthAngles * NumElevationRays;
+}
+
+float USonarArrayComponent::EstimatePingDurationMs() const
+{
+	const int32 TotalRays = ComputeEstimatedTotalRays();
+	const float AvgStepsPerRay = 1500.0f;
+	const float CostPerStepNs = 100.0f;
+	const float EstimatedMs = (TotalRays * AvgStepsPerRay * CostPerStepNs) / 1e6f;
+	return EstimatedMs;
+}
+
 void USonarArrayComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	FActorComponentTickFunction* ThisTickFunction)
 {
@@ -55,7 +87,11 @@ void USonarArrayComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 
 	TimeSinceLastPing += DeltaTime;
 
-	if (bAutoFire && !bIsPinging && TimeSinceLastPing >= PingIntervalSeconds)
+	if (PingState == ESonarPingState::Computing)
+	{
+		ProcessPingBatch();
+	}
+	else if (bAutoFire && PingState == ESonarPingState::Idle && TimeSinceLastPing >= PingIntervalSeconds)
 	{
 		FirePing();
 	}
@@ -69,27 +105,36 @@ void USonarArrayComponent::FirePing()
 		return;
 	}
 
-	bIsPinging = true;
-	TimeSinceLastPing = 0.0f;
-	LastPingTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+	if (PingState != ESonarPingState::Idle)
+	{
+		UE_LOG(LogSubmarineSonar, Verbose, TEXT("FirePing ignored - ping already in progress"));
+		return;
+	}
 
-	ExecutePing();
-
-	bIsPinging = false;
-	OnSonarDataUpdated.Broadcast(CurrentRays);
+	StartPing();
 }
 
-void USonarArrayComponent::ExecutePing()
+void USonarArrayComponent::StartPing()
 {
-	CurrentRays.Empty();
+	TRACE_CPUPROFILER_EVENT_SCOPE(SonarArray_StartPing);
+
+	PingState = ESonarPingState::Computing;
+	TimeSinceLastPing = 0.0f;
+	LastPingTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+	PingStartTime = FPlatformTime::Seconds();
+	CurrentRayIndex = 0;
+	CurrentAzimuthIndex = 0;
+	LastPingTotalSteps = 0;
+	PingProgress = 0.0f;
+
+	TotalRaysToTrace = ComputeEstimatedTotalRays();
+	PendingRays.Empty();
+	PendingRays.Reserve(TotalRaysToTrace);
 
 	const FVector OwnerLocation = GetOwner() ? GetOwner()->GetActorLocation() : FVector::ZeroVector;
-	const FVector LaunchPos = OwnerLocation + ArrayOffset;
 	const FRotator OwnerRotation = GetOwner() ? GetOwner()->GetActorRotation() : FRotator::ZeroRotator;
 
-	float AzimuthBase = OwnerRotation.Yaw;
-	float AzimuthStart, AzimuthEnd;
-
+	const float AzimuthBase = OwnerRotation.Yaw;
 	if (HorizontalBeamwidthDeg >= 359.9f)
 	{
 		AzimuthStart = 0.0f;
@@ -100,30 +145,145 @@ void USonarArrayComponent::ExecutePing()
 		AzimuthStart = AzimuthBase - HorizontalBeamwidthDeg * 0.5f;
 		AzimuthEnd = AzimuthBase + HorizontalBeamwidthDeg * 0.5f;
 	}
+	AzimuthStep = NumAzimuthAngles <= 1 ? 0.0f : (AzimuthEnd - AzimuthStart) / (NumAzimuthAngles - 1);
+	CurrentAzimuth = AzimuthStart;
 
-	const float AzimuthStep = NumAzimuthAngles <= 1 ? 0.0f : (AzimuthEnd - AzimuthStart) / (NumAzimuthAngles - 1);
-	const float ElevationStep = NumElevationRays <= 1 ? 0.0f : (MaxElevationAngleDeg - MinElevationAngleDeg) / (NumElevationRays - 1);
+	const float LaunchDepth = FMath::Abs((OwnerLocation + ArrayOffset).Z);
+	const float SOFARAxisDepth = SSP->GetSOFARAxisDepth();
+	bWasNearSOFAR = FMath::Abs(LaunchDepth - SOFARAxisDepth) < 200.0f;
 
-	int32 RayCounter = 0;
-	const int32 EstimatedTotal = NumAzimuthAngles * NumElevationRays;
-	CurrentRays.Reserve(EstimatedTotal);
+	const float EstimatedMs = EstimatePingDurationMs();
+	OnPingStarted.Broadcast(EstimatedMs);
 
-	for (int32 AzIdx = 0; AzIdx < NumAzimuthAngles; AzIdx++)
+	UE_LOG(LogSubmarineSonar, Log,
+		TEXT("Sonar ping started: %d elevation × %d azimuth = %d total rays, "
+			 "estimated %.1f ms, depth %.1fm %s"),
+		NumElevationRays, NumAzimuthAngles, TotalRaysToTrace, EstimatedMs,
+		LaunchDepth, bWasNearSOFAR ? TEXT("[NEAR SOFAR AXIS]") : TEXT(""));
+
+	ProcessPingBatch();
+}
+
+void USonarArrayComponent::ProcessPingBatch()
+{
+	if (!RayTracer || !SSP)
 	{
-		const float Azimuth = AzimuthStart + AzIdx * AzimuthStep;
+		return;
+	}
 
-		for (int32 ElIdx = 0; ElIdx < NumElevationRays; ElIdx++)
+	TRACE_CPUPROFILER_EVENT_SCOPE(SonarArray_ProcessBatch);
+
+	const FVector OwnerLocation = GetOwner() ? GetOwner()->GetActorLocation() : FVector::ZeroVector;
+	const FVector LaunchPos = OwnerLocation + ArrayOffset;
+
+	const double BatchStartTime = FPlatformTime::Seconds();
+	const double BudgetSeconds = FrameTimeBudgetMs / 1000.0;
+	int32 RaysThisBatch = 0;
+
+	const float ElevationStep = NumElevationRays <= 1 ? 0.0f :
+		(MaxElevationAngleDeg - MinElevationAngleDeg) / (NumElevationRays - 1);
+
+	while (CurrentAzimuthIndex < NumAzimuthAngles)
+	{
+		const float Azimuth = AzimuthStart + CurrentAzimuthIndex * AzimuthStep;
+
+		while (CurrentRayIndex < NumElevationRays)
 		{
-			const float Elevation = MinElevationAngleDeg + ElIdx * ElevationStep;
+			const float Elevation = MinElevationAngleDeg + CurrentRayIndex * ElevationStep;
 			FAcousticRay Ray = RayTracer->TraceSingleRay(LaunchPos, Elevation, Azimuth);
-			Ray.RayID = RayCounter++;
-			CurrentRays.Add(Ray);
+			Ray.RayID = PendingRays.Num();
+			PendingRays.Add(Ray);
+
+			LastPingTotalSteps += Ray.TotalSteps;
+			CurrentRayIndex++;
+			RaysThisBatch++;
+
+			const double Elapsed = FPlatformTime::Seconds() - BatchStartTime;
+			if (Elapsed >= BudgetSeconds)
+			{
+				break;
+			}
+		}
+
+		if (CurrentRayIndex >= NumElevationRays)
+		{
+			CurrentRayIndex = 0;
+			CurrentAzimuthIndex++;
+		}
+
+		const double Elapsed = FPlatformTime::Seconds() - BatchStartTime;
+		if (Elapsed >= BudgetSeconds)
+		{
+			break;
 		}
 	}
 
+	const int32 TotalCompleted = PendingRays.Num();
+	PingProgress = TotalRaysToTrace > 0 ? (float)TotalCompleted / TotalRaysToTrace : 1.0f;
+
+	OnPingProgress.Broadcast(PingProgress, TotalCompleted);
+
+	if (bEnableInProgressUpdates && RaysThisBatch > 0)
+	{
+		CurrentRays = PendingRays;
+		OnSonarDataUpdated.Broadcast(CurrentRays);
+	}
+
+	if (CurrentAzimuthIndex >= NumAzimuthAngles)
+	{
+		CompletePing();
+	}
+}
+
+void USonarArrayComponent::CompletePing()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(SonarArray_CompletePing);
+
+	const double TotalSeconds = FPlatformTime::Seconds() - PingStartTime;
+	LastPingDurationMs = (float)(TotalSeconds * 1000.0);
+
+	CurrentRays = PendingRays;
 	TotalRaysTraced += CurrentRays.Num();
-	UE_LOG(LogSubmarineSonar, Log, TEXT("Sonar ping fired: %d rays traced, max range: %.1f km"),
-		CurrentRays.Num(), TracingConfig.MaxRangeKilometers);
+	PingState = ESonarPingState::Completed;
+	PingProgress = 1.0f;
+
+	int32 SOFARTerminated = 0;
+	int32 TLTerminated = 0;
+	int32 RangeTerminated = 0;
+
+	for (const FAcousticRay& Ray : CurrentRays)
+	{
+		switch (Ray.TerminationReason)
+		{
+		case ERayTerminationReason::SOFARChannelCycleDetected: SOFARTerminated++; break;
+		case ERayTerminationReason::TransmissionLossThreshold: TLTerminated++; break;
+		case ERayTerminationReason::MaxRangeReached: RangeTerminated++; break;
+		default: break;
+		}
+	}
+
+	UE_LOG(LogSubmarineSonar, Log,
+		TEXT("Sonar ping complete: %d rays in %.2f ms (avg %.2f μs/ray), "
+			 "%d total steps (avg %.0f steps/ray). "
+			 "Terminations: %d range, %d TL, %d SOFAR cycle"),
+		CurrentRays.Num(), LastPingDurationMs,
+		CurrentRays.Num() > 0 ? LastPingDurationMs * 1000.0f / CurrentRays.Num() : 0.0f,
+		LastPingTotalSteps,
+		CurrentRays.Num() > 0 ? (float)LastPingTotalSteps / CurrentRays.Num() : 0.0f,
+		RangeTerminated, TLTerminated, SOFARTerminated);
+
+	OnSonarDataUpdated.Broadcast(CurrentRays);
+	OnPingComplete.Broadcast(LastPingDurationMs);
+
+	PingState = ESonarPingState::Idle;
+}
+
+void USonarArrayComponent::ForcePingComplete()
+{
+	if (PingState == ESonarPingState::Computing)
+	{
+		CompletePing();
+	}
 }
 
 TArray<FVector> USonarArrayComponent::GetRayPathPoints(int32 RayIndex) const
