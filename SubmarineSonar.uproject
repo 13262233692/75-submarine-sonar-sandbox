@@ -1,0 +1,30 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.3",
+	"Category": "Simulations",
+	"Description": "High-fidelity ocean sonar simulator for submarine tactical推演",
+	"Modules": [
+		{
+			"Name": "SubmarineSonar",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [
+				"Engine",
+				"CoreUObject",
+				"PhysicsCore",
+				"Niagara",
+				"NiagaraCore"
+			]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "Niagara",
+			"Enabled": true
+		},
+		{
+			"Name": "ChaosSolverPlugin",
+			"Enabled": true
+		}
+	]
+}
